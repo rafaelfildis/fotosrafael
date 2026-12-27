@@ -1,7 +1,8 @@
 import type { Library, NewPhoto, Operation, Photo, Variant } from './library.ts';
 import { pathOf } from './library.ts';
 
-export type State = { library: Library; limit: number; storage: 'vercel' | 'local' };
+export type State = { library: Library; limit: number; storage: 'r2' | 'vercel' | 'local' };
+export type Files = Partial<Record<Variant, Blob>>;
 
 async function read<T>(response: Response): Promise<T> {
   if (response.status === 401) {
@@ -20,29 +21,51 @@ export const send = (operation: Operation) =>
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(operation),
-  }).then((r) => read<State>(r));
+  }).then((r) => read<{ now: string; sizes: Record<string, number> }>(r));
 
 export const urlOf = (p: Photo, variant: Variant) => `/api/photo/${p.id}/${variant}`;
 export const downloadUrl = (p: Photo) => `${urlOf(p, 'original')}?download=${encodeURIComponent(p.name)}`;
 
-export async function store(state: State, id: string, variant: Variant, file: Blob) {
-  const path = pathOf(id, variant);
-  if (state.storage === 'local') {
-    const response = await fetch(`/api/upload?path=${encodeURIComponent(path)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': file.type },
-      body: file,
-    });
-    await read(response);
+export async function store(kind: State['storage'], id: string, files: Files) {
+  const list = Object.entries(files).map(([variant, file]) => ({ path: pathOf(id, variant as Variant), file }));
+  if (kind === 'r2') {
+    const { urls } = await fetch('/api/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: list.map(({ path, file }) => ({ path, type: file.type, size: file.size })) }),
+    }).then((r) => read<{ urls: string[] }>(r));
+    await Promise.all(list.map(({ file }, i) => putFile(urls[i], file)));
+    return;
+  }
+  if (kind === 'local') {
+    for (const { path, file } of list)
+      await read(
+        await fetch(`/api/upload?path=${encodeURIComponent(path)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': file.type },
+          body: file,
+        }),
+      );
     return;
   }
   const { uploadPresigned } = await import('@vercel/blob/client');
-  await uploadPresigned(path, file, {
-    access: 'private',
-    contentType: file.type,
-    handleUploadUrl: '/api/upload',
-    clientPayload: String(file.size),
-  });
+  for (const { path, file } of list)
+    await uploadPresigned(path, file, {
+      access: 'private',
+      contentType: file.type,
+      handleUploadUrl: '/api/upload',
+      clientPayload: String(file.size),
+    });
+}
+
+/** Em envios longos, oscilações de rede são esperadas: tenta três vezes. */
+async function putFile(url: string, file: Blob) {
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url, { method: 'PUT', headers: { 'Content-Type': file.type }, body: file }).catch(() => null);
+    if (response?.ok) return;
+    if (attempt === 3 || response?.status === 403) throw new Error('O armazenamento não recebeu o arquivo. Tente novamente.');
+    await new Promise((r) => setTimeout(r, 1000 * attempt));
+  }
 }
 
 const TYPES: Record<string, string> = {
@@ -64,7 +87,7 @@ export async function hashOf(file: File) {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function resize(source: ImageBitmap, longest: number, quality: number): Promise<Blob> {
+async function resize(source: ImageBitmap, longest: number, quality: number, type = 'image/jpeg'): Promise<Blob> {
   const scale = Math.min(1, longest / Math.max(source.width, source.height));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(source.width * scale));
@@ -78,7 +101,7 @@ async function resize(source: ImageBitmap, longest: number, quality: number): Pr
   return new Promise((resolve, reject) =>
     canvas.toBlob(
       (blob) => (blob ? resolve(blob) : reject(new Error('O navegador não conseguiu preparar a imagem.'))),
-      'image/jpeg',
+      type,
       quality,
     ),
   );
@@ -98,7 +121,7 @@ async function metadata(file: File, heic: boolean) {
   return exifr.parse(data.slice(start + 6).buffer, { gps: true }).catch(() => found);
 }
 
-export type Prepared = { photo: NewPhoto; files: Partial<Record<Variant, Blob>> };
+export type Prepared = { photo: NewPhoto; files: Files };
 
 /** Lê os dados da foto e gera a miniatura no próprio aparelho, antes do envio. */
 export async function prepare(file: File, hash: string, saveSpace: boolean): Promise<Prepared> {
@@ -116,18 +139,20 @@ export async function prepare(file: File, hash: string, saveSpace: boolean): Pro
   });
 
   try {
-    const files: Partial<Record<Variant, Blob>> = { thumb: await resize(bitmap, 640, 0.8) };
+    const files: Files = { thumb: await resize(bitmap, 640, 0.8) };
     let name = file.name;
     let original: Blob = file.type === type ? file : new Blob([file], { type });
     let hasView = false;
     if (saveSpace && type !== 'image/gif') {
-      const smaller = await resize(bitmap, 2560, 0.85);
-      if (smaller.size < file.size) {
+      // WebP ocupa bem menos; navegadores que não o geram devolvem PNG, e então vale o JPEG.
+      let smaller = await resize(bitmap, 2048, 0.8, 'image/webp');
+      if (smaller.type !== 'image/webp') smaller = await resize(bitmap, 2048, 0.8);
+      if (heic || smaller.size < file.size) {
         original = smaller;
-        name = name.replace(/\.[^.]+$/, '') + '.jpg';
+        name = name.replace(/\.[^.]+$/, '') + (smaller.type === 'image/webp' ? '.webp' : '.jpg');
       }
     }
-    if (heic && original.type !== 'image/jpeg') {
+    if (heic && original.type === type) {
       files.view = await resize(bitmap, 2048, 0.85);
       hasView = true;
     }

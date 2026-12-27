@@ -1,8 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { downloadUrl, loadState, send, urlOf, type State } from '@/lib/client';
-import { searchPhotos, usedBytes, type Operation, type Photo } from '@/lib/library';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { downloadUrl, isImage, loadState, send, urlOf, type State } from '@/lib/client';
+import { applyOperation, searchPhotos, usedBytes, type Operation, type Photo } from '@/lib/library';
 import { bytes, photosLabel, plural } from './format';
 import Icon, { type IconName } from './Icon';
 import NameDialog from './NameDialog';
@@ -32,30 +32,46 @@ function byMonth(photos: Photo[]): Month[] {
   return [...groups.values()];
 }
 
+/** A altura dos meses fora da tela é estimada; ao chegar perto, ela muda e a posição é corrigida. */
+function jumpTo(id: string, tries = 20) {
+  const month = document.getElementById(id);
+  if (!month) return;
+  month.scrollIntoView({ behavior: 'instant' });
+  if (tries) requestAnimationFrame(() => jumpTo(id, tries - 1));
+}
+
 const day = (iso: string) => new Date(iso).toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
 
 export default function Gallery() {
   const [state, setState] = useState<State | null>(null);
   const [loadError, setLoadError] = useState('');
   const [place, setPlace] = useState<Place>('all');
-  const [query, setQuery] = useState('');
+  const [typed, setQuery] = useState('');
+  const query = useDeferredValue(typed);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selecting, setSelecting] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [notice, setNotice] = useState<{ text: string; undo?: Operation } | null>(null);
-  const [saveSpace, setSaveSpace] = useState(false);
+  const [saveSpace, setSaveSpace] = useState(true);
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const anchor = useRef<string | null>(null);
-  const uploads = useUploads(state, setState);
+  const folder = useRef<HTMLInputElement>(null);
+
+  // O servidor grava a operação, e a mesma regra é aplicada à cópia aberta aqui.
+  const commit = useCallback(async (operation: Operation) => {
+    const { now, sizes } = await send(operation);
+    setState((s) => s && { ...s, library: applyOperation(s.library, operation, now, sizes) });
+  }, []);
+  const uploads = useUploads(state, commit);
 
   const load = useCallback(() => {
     setLoadError('');
     loadState().then(setState, (e: Error) => setLoadError(e.message));
   }, []);
   useEffect(load, [load]);
-  useEffect(() => setSaveSpace(localStorage.getItem('economizar-espaco') === '1'), []);
+  useEffect(() => setSaveSpace(localStorage.getItem('economizar-espaco') !== '0'), []);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(null), 6000);
@@ -79,14 +95,14 @@ export default function Gallery() {
 
   const act = useCallback(async (operation: Operation, message?: string, undo?: Operation) => {
     try {
-      setState(await send(operation));
+      await commit(operation);
       if (message) setNotice({ text: message, undo });
       return true;
     } catch (error) {
       setNotice({ text: error instanceof Error ? error.message : 'Não foi possível salvar.' });
       return false;
     }
-  }, []);
+  }, [commit]);
 
   const clearSelection = () => {
     setSelected(new Set());
@@ -220,11 +236,11 @@ export default function Gallery() {
               type="search"
               placeholder="Buscar por legenda, álbum, mês ou câmera"
               aria-label="Buscar fotos"
-              value={query}
+              value={typed}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          <label className="switch" title="Reduz as fotos para até 2560 pixels antes do envio">
+          <label className="switch" title="Envia cópias de até 2048 pixels. Desmarque para guardar os arquivos originais.">
             <input
               type="checkbox"
               checked={saveSpace}
@@ -233,12 +249,29 @@ export default function Gallery() {
                 localStorage.setItem('economizar-espaco', e.target.checked ? '1' : '0');
               }}
             />
-            Economizar espaço
+            Enviar cópias reduzidas
           </label>
+          <button onClick={() => folder.current?.click()}>Enviar pasta</button>
           <button className="primary" onClick={() => picker.current?.click()}>
             <Icon name="upload" />
             Enviar fotos
           </button>
+          <input
+            ref={(input) => {
+              folder.current = input;
+              input?.setAttribute('webkitdirectory', '');
+            }}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              // Pastas costumam trazer outros arquivos junto; só as imagens interessam.
+              const images = [...(e.target.files ?? [])].filter(isImage);
+              if (images.length) add(images);
+              else setNotice({ text: 'Esta pasta não tem fotos.' });
+              e.target.value = '';
+            }}
+          />
           <input
             ref={picker}
             type="file"
@@ -306,7 +339,7 @@ export default function Gallery() {
         )}
 
         {months.map((m) => (
-          <section key={m.key} id={`mes-${m.key}`} className="month">
+          <section key={m.key} id={`mes-${m.key}`} className="month" style={{ '--count': m.photos.length } as CSSProperties}>
             <h2>
               {m.month} <span>{m.year}</span>
             </h2>
@@ -355,6 +388,10 @@ export default function Gallery() {
             <a
               key={m.key}
               href={`#mes-${m.key}`}
+              onClick={(e) => {
+                e.preventDefault();
+                jumpTo(`mes-${m.key}`);
+              }}
               aria-label={`${m.month} de ${m.year}, ${photosLabel(m.photos.length)}`}
               style={{ '--amount': m.photos.length / most } as CSSProperties}
             >

@@ -1,6 +1,7 @@
 import { issueSignedToken } from '@vercel/blob';
 import { handleUploadPresigned, type HandleUploadPresignedBody } from '@vercel/blob/client';
 import { IMAGE_TYPES, InvalidOperation, parsePath } from '@/lib/library';
+import { uploadUrl } from '@/lib/r2';
 import { hasRoomFor } from '@/lib/repository';
 import { hasSession, unauthorized } from '@/lib/session';
 import { storage, writeLocalFile } from '@/lib/storage';
@@ -20,9 +21,25 @@ const refuse = (error: unknown) => {
   throw error;
 };
 
-/** Na Vercel: autoriza o navegador a enviar um único arquivo direto ao armazenamento privado. */
+type Wanted = { path: string; type: string; size: number };
+
+/** No R2: assina de uma vez os endereços de envio dos arquivos de uma foto. */
+async function signForR2(files: Wanted[]) {
+  if (!Array.isArray(files) || !files.length || files.length > 3) throw new InvalidOperation('Pedido inválido.');
+  for (const file of files) {
+    if (!IMAGE_TYPES.includes(file.type)) throw new InvalidOperation('Formato de imagem não aceito.');
+    await check(file.path, file.size);
+  }
+  return Response.json({ urls: await Promise.all(files.map((f) => uploadUrl(f.path, f.type, f.size))) });
+}
+
+/** Autoriza o navegador a enviar um único arquivo direto ao armazenamento privado. */
 export async function POST(request: Request) {
   if (!(await hasSession())) return unauthorized();
+  if (storage().kind === 'r2') {
+    const { files } = await request.json();
+    return signForR2(files).catch(refuse);
+  }
   const body = (await request.json()) as HandleUploadPresignedBody;
   if (body.type !== 'blob.generate-presigned-url')
     return Response.json({ error: 'Pedido inválido.' }, { status: 400 });

@@ -1,4 +1,5 @@
 import 'server-only';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   applyOperation,
   emptyLibrary,
@@ -13,18 +14,24 @@ import {
 } from './library.ts';
 import { storage, WriteConflict } from './storage.ts';
 
-const INDEX = 'library.json';
+const INDEX = 'library.json.gz';
 const ATTEMPTS = 6;
 const ORPHAN_AGE = 24 * 60 * 60 * 1000;
 
 export const limitBytes = () => (Number(process.env.STORAGE_LIMIT_MB) || 900) * 1024 * 1024;
 
 export async function loadLibrary(): Promise<{ library: Library; tag: string | null }> {
-  const stored = await storage().readText(INDEX);
-  return stored
-    ? { library: JSON.parse(stored.text) as Library, tag: stored.tag }
-    : { library: emptyLibrary(), tag: null };
+  const stored = await storage().readData(INDEX);
+  const library = stored ? (JSON.parse(gunzipSync(stored.data).toString()) as Library) : emptyLibrary();
+  remember(library);
+  return { library, tag: stored?.tag ?? null };
 }
+
+// Durante um envio grande, consultar o acervo a cada foto seria lento; basta o total recente.
+let recent = { bytes: 0, at: 0 };
+const remember = (library: Library) => {
+  recent = { bytes: usedBytes(library), at: Date.now() };
+};
 
 /** Mede os arquivos no armazenamento, em vez de confiar no tamanho informado pelo navegador. */
 async function measure(operation: Operation): Promise<Record<string, number>> {
@@ -43,13 +50,17 @@ async function measure(operation: Operation): Promise<Record<string, number>> {
   return sizes;
 }
 
-export async function change(operation: Operation): Promise<Library> {
+export type Change = { now: string; sizes: Record<string, number> };
+
+/** Grava a operação e devolve o necessário para o navegador repeti-la sobre a própria cópia. */
+export async function change(operation: Operation): Promise<Change> {
   const sizes = await measure(operation);
+  const now = new Date().toISOString();
   for (let attempt = 1; ; attempt++) {
     const { library, tag } = await loadLibrary();
-    const next = applyOperation(library, operation, new Date().toISOString(), sizes);
+    const next = applyOperation(library, operation, now, sizes);
     try {
-      await storage().writeText(INDEX, JSON.stringify(next), tag);
+      await storage().writeData(INDEX, new Uint8Array(gzipSync(JSON.stringify(next))), tag);
     } catch (error) {
       if (!(error instanceof WriteConflict) || attempt === ATTEMPTS) throw error;
       await new Promise((r) => setTimeout(r, 50 * attempt + Math.random() * 100));
@@ -57,7 +68,8 @@ export async function change(operation: Operation): Promise<Library> {
     }
     // Os arquivos só são apagados depois que o acervo deixou de citá-los.
     if (operation.op === 'deleteForever') await sweep(library, next);
-    return next;
+    remember(next);
+    return { now, sizes };
   }
 }
 
@@ -76,5 +88,6 @@ async function sweep(before: Library, after: Library) {
 }
 
 export async function hasRoomFor(bytes: number): Promise<boolean> {
-  return usedBytes((await loadLibrary()).library) + bytes <= limitBytes();
+  if (Date.now() - recent.at > 60_000) await loadLibrary();
+  return recent.bytes + bytes <= limitBytes();
 }

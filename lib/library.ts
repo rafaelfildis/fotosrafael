@@ -199,6 +199,7 @@ export function applyOperation(
   }
 }
 
+const longDate = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' });
 const fold = (s: string) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 
 /** Busca por legenda, arquivo, câmera, álbum, mês e ano, ignorando acentos. */
@@ -209,7 +210,7 @@ export function searchPhotos(lib: Library, photos: Photo[], query: string): Phot
   for (const a of lib.albums)
     for (const id of a.photoIds) albumNames.set(id, `${albumNames.get(id) ?? ''} ${a.name}`);
   return photos.filter((p) => {
-    const when = new Date(p.takenAt).toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' });
+    const when = longDate.format(new Date(p.takenAt));
     const haystack = fold([p.caption, p.name, p.camera ?? '', albumNames.get(p.id) ?? '', when].join(' '));
     return terms.every((t) => haystack.includes(t));
   });

@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { hashOf, isImage, prepare, send, store, type State } from '@/lib/client';
-import type { NewPhoto, Variant } from '@/lib/library';
+import { hashOf, isImage, prepare, store, type State } from '@/lib/client';
+import type { NewPhoto, Operation } from '@/lib/library';
 
 export type UploadStatus = {
   total: number;
@@ -14,10 +14,10 @@ export type UploadStatus = {
 
 type Job = { file: File; albumId?: string; saveSpace: boolean };
 
-const WORKERS = 3;
-const BATCH = 10;
+const WORKERS = 4;
+const BATCH = 25;
 
-export function useUploads(state: State | null, onState: (s: State) => void) {
+export function useUploads(state: State | null, commit: (operation: Operation) => Promise<void>) {
   const [status, setStatus] = useState<UploadStatus | null>(null);
   const jobs = useRef<Job[]>([]);
   const running = useRef(false);
@@ -50,7 +50,7 @@ export function useUploads(state: State | null, onState: (s: State) => void) {
       if (photos.length < minimum) return;
       const batch = photos.splice(0, BATCH);
       try {
-        onState(await send({ op: 'addPhotos', photos: batch, albumId }));
+        await commit({ op: 'addPhotos', photos: batch, albumId });
         update((s) => ({ ...s, done: s.done + batch.length }));
       } catch (error) {
         for (const p of batch) {
@@ -74,8 +74,7 @@ export function useUploads(state: State | null, onState: (s: State) => void) {
           }
           hashes.add(hash);
           const { photo, files } = await prepare(file, hash, saveSpace);
-          for (const [variant, blob] of Object.entries(files))
-            await store(latest.current!, photo.id, variant as Variant, blob);
+          await store(latest.current!.storage, photo.id, files);
           ready.set(albumId, [...(ready.get(albumId) ?? []), photo]);
           await register(albumId, BATCH);
         } catch (error) {
